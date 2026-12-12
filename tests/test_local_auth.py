@@ -2,17 +2,28 @@
 
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
 
+from server_memory.config import MemoryConfig
 from server_memory.local_auth import (
+    DAEMON_AUTH_NONCE_HEADER,
+    DAEMON_AUTH_PATH,
+    DAEMON_AUTH_RESPONSE_HEADER,
+    DAEMON_AUTH_VERSION,
+    LocalAuthProofMiddleware,
     LocalTokenVerifier,
+    build_daemon_bearer_token,
+    build_daemon_challenge_proof,
+    build_daemon_response_proof,
     compatible_auth_token_paths,
     ensure_local_auth_token,
     read_local_auth_token,
     read_local_auth_tokens,
 )
+from server_memory.server import create_server
 from server_memory.stdio_proxy import build_request_headers
 
 
@@ -75,6 +86,132 @@ async def test_local_token_verifier_accepts_matching_token():
     assert accepted is not None
     assert accepted.client_id == "server-memory-local"
     assert rejected is None
+
+
+@pytest.mark.asyncio
+async def test_local_token_verifier_accepts_derived_token_only_once():
+    verifier = LocalTokenVerifier("expected-token")
+    nonce = "ab" * 32
+    challenge = verifier.issue_challenge(nonce)
+
+    assert challenge is not None
+    bearer = build_daemon_bearer_token(
+        "expected-token",
+        challenge["instance_id"],
+        challenge["timestamp"],
+        nonce,
+    )
+
+    accepted = await verifier.verify_token(bearer)
+    replayed = await verifier.verify_token(bearer)
+    restarted = await LocalTokenVerifier("expected-token").verify_token(bearer)
+
+    assert accepted is not None
+    assert replayed is None
+    assert restarted is None
+
+
+@pytest.mark.asyncio
+async def test_local_auth_middleware_proves_challenge_and_response():
+    async def app(scope, receive, send):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    async def receive():
+        return {"type": "http.request", "body": b""}
+
+    token = "expected-token"
+    nonce = "cd" * 32
+    verifier = LocalTokenVerifier(token)
+    middleware = LocalAuthProofMiddleware(app, verifier)
+    messages: list[dict] = []
+
+    async def send(message):
+        messages.append(message)
+
+    await middleware(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": DAEMON_AUTH_PATH,
+            "headers": [(DAEMON_AUTH_NONCE_HEADER.lower().encode("ascii"), nonce.encode("ascii"))],
+        },
+        receive,
+        send,
+    )
+
+    challenge = json.loads(messages[1]["body"].decode("utf-8"))
+    assert challenge["version"] == DAEMON_AUTH_VERSION
+    assert challenge["proof"] == build_daemon_challenge_proof(
+        token,
+        challenge["instance_id"],
+        challenge["timestamp"],
+        nonce,
+    )
+
+    bearer = build_daemon_bearer_token(
+        token,
+        challenge["instance_id"],
+        challenge["timestamp"],
+        nonce,
+    )
+    messages.clear()
+    await middleware(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp",
+            "headers": [(b"authorization", f"Bearer {bearer}".encode("ascii"))],
+        },
+        receive,
+        send,
+    )
+
+    response_headers = dict(messages[0]["headers"])
+    assert response_headers[DAEMON_AUTH_RESPONSE_HEADER.lower().encode("ascii")] == (
+        build_daemon_response_proof(
+            token,
+            challenge["instance_id"],
+            challenge["timestamp"],
+            nonce,
+        ).encode("ascii")
+    )
+
+    messages.clear()
+    forged_bearer = f"{bearer[:-1]}{'0' if bearer[-1] != '0' else '1'}"
+    await middleware(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp",
+            "headers": [(b"authorization", f"Bearer {forged_bearer}".encode("ascii"))],
+        },
+        receive,
+        send,
+    )
+
+    forged_response_headers = dict(messages[0]["headers"])
+    assert DAEMON_AUTH_RESPONSE_HEADER.lower().encode("ascii") not in forged_response_headers
+
+
+def test_authenticated_http_app_is_wrapped_without_changing_auth_disabled_mode(tmp_path):
+    config = MemoryConfig(
+        auth_token_path=tmp_path / "auth.token",
+        embedding_enabled=False,
+        global_db_enabled=False,
+    )
+
+    authenticated_server = create_server(config, enable_http_auth=True)
+    unauthenticated_server = create_server(config, enable_http_auth=False)
+
+    assert isinstance(authenticated_server.streamable_http_app(), LocalAuthProofMiddleware)
+    assert not isinstance(unauthenticated_server.streamable_http_app(), LocalAuthProofMiddleware)
 
 
 def test_build_request_headers_include_session_and_auth():

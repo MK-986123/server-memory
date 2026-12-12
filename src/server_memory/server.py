@@ -17,7 +17,12 @@ from .config import MemoryConfig
 from .db import Database
 from .embeddings import EmbeddingEngine
 from .graph import KnowledgeGraphManager
-from .local_auth import LocalTokenVerifier, build_local_auth_settings, ensure_local_auth_token
+from .local_auth import (
+    LocalAuthProofMiddleware,
+    LocalTokenVerifier,
+    build_local_auth_settings,
+    ensure_local_auth_token,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +31,25 @@ _startup_cleanup_started = False
 
 PREFERENCE_TAG = "preference"
 WORKSPACE_MEMORY_SCORE_BONUS = 0.2
+
+
+class ServerMemoryFastMCP(FastMCP):
+    """FastMCP application that adds mutual proof to authenticated HTTP transports."""
+
+    local_token_verifier: LocalTokenVerifier | None = None
+
+    def _with_local_auth_proof(self, app: Any) -> Any:
+        if self.local_token_verifier is None:
+            return app
+        return LocalAuthProofMiddleware(app, self.local_token_verifier)
+
+    def sse_app(self, *args: Any, **kwargs: Any) -> Any:
+        return self._with_local_auth_proof(super().sse_app(*args, **kwargs))
+
+    def streamable_http_app(self) -> Any:
+        return self._with_local_auth_proof(super().streamable_http_app())
+
+
 Scope = Literal["workspace", "global", "all"]
 
 INSTRUCTIONS = (
@@ -374,7 +398,7 @@ def create_server(
         finally:
             _close_lifespan_databases(db, global_db)
 
-    mcp = FastMCP(
+    mcp = ServerMemoryFastMCP(
         "server-memory",
         instructions=INSTRUCTIONS,
         lifespan=lifespan,
@@ -383,6 +407,7 @@ def create_server(
         auth=auth_settings,
         token_verifier=token_verifier,
     )
+    mcp.local_token_verifier = token_verifier
 
     def _get_ctx(
         ctx: Context,
