@@ -33,7 +33,7 @@ It is designed for agents that repeatedly work on the same repositories, systems
 
 > It is intentionally boring where memory should be boring: local storage, explicit tools, inspectable data, bounded output, and predictable failure modes.
 
-Data remains local unless it is explicitly exported. The default transport is stdio. An optional shared HTTP daemon binds to localhost and uses local bearer-token authentication by default.
+Data remains local unless it is explicitly exported. The default transport is stdio. An optional shared HTTP daemon binds to localhost and uses mutually authenticated local-token proofs by default.
 
 ## Why server-memory
 
@@ -365,7 +365,7 @@ Configuration is environment-driven. Empty path overrides in `.env.example` use 
 | :--- | :--- | :--- |
 | `MEMORY_IMPORT_JSONL` | Unset | Import JSONL on startup |
 | `MEMORY_SESSION_ID` | Unset | Session identifier for activity logging |
-| `MEMORY_HTTP_AUTH_ENABLED` | `true` | Require bearer authentication for the shared HTTP daemon |
+| `MEMORY_HTTP_AUTH_ENABLED` | `true` | Require mutual local-token proofs for the shared HTTP daemon |
 | `MEMORY_AUTH_TOKEN_PATH` | Platform runtime directory | Local HTTP daemon token file |
 
 </details>
@@ -445,8 +445,9 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution guidance and [`AGENTS.
 > Memory databases, exports, backups, and activity logs can contain sensitive user data.
 
 - The stdio server writes protocol data to stdout. Diagnostics should go to stderr or logs.
-- The shared HTTP daemon defaults to `127.0.0.1` and local bearer-token authentication.
-- The bearer token is generated locally and stored under a platform-native runtime directory unless `MEMORY_AUTH_TOKEN_PATH` is set.
+- The shared HTTP daemon defaults to `127.0.0.1` and mutually authenticates each proxy request.
+- The local token is generated under a platform-native runtime directory unless `MEMORY_AUTH_TOKEN_PATH` is set.
+- The proxy sends only daemon-instance-bound, one-time proofs; it never sends the reusable local token.
 - No external service credentials are required for the core server.
 - Optional embeddings may load local or cached model files depending on the environment and installed extras.
 - Review exported graph content before sharing it.

@@ -1,4 +1,4 @@
-"""Tests for stdio proxy auth token refresh and error handling."""
+"""Tests for stdio proxy daemon authentication and error handling."""
 
 from __future__ import annotations
 
@@ -9,6 +9,16 @@ import httpx
 import pytest
 
 from server_memory import stdio_proxy
+from server_memory.local_auth import (
+    DAEMON_AUTH_RESPONSE_HEADER,
+    DAEMON_AUTH_VERSION,
+    build_daemon_challenge_proof,
+    build_daemon_response_proof,
+)
+
+_AUTH_NONCE = "01" * 32
+_AUTH_INSTANCE_ID = "02" * 16
+_AUTH_TIMESTAMP = "1800000000"
 
 
 class _FakeStreamResponse:
@@ -36,8 +46,16 @@ class _FakeClient:
         self._responses = responses
         self.calls: list[dict[str, object]] = []
 
-    def stream(self, method: str, url: str, json: dict, headers: dict[str, str]):
-        self.calls.append({"method": method, "url": url, "json": json, "headers": dict(headers)})
+    def stream(
+        self,
+        method: str,
+        url: str,
+        json: dict | None = None,
+        headers: dict[str, str] | None = None,
+    ):
+        self.calls.append(
+            {"method": method, "url": url, "json": json, "headers": dict(headers or {})}
+        )
         return self._responses.pop(0)
 
 
@@ -45,26 +63,65 @@ class _RaisingClient:
     def __init__(self, exc: httpx.RequestError):
         self.exc = exc
 
-    def stream(self, method: str, url: str, json: dict, headers: dict[str, str]):
+    def stream(
+        self,
+        method: str,
+        url: str,
+        json: dict | None = None,
+        headers: dict[str, str] | None = None,
+    ):
         raise self.exc
 
 
+def _authenticated_responses(
+    token: str,
+    response_body: bytes,
+    response_status: int = 200,
+) -> list[_FakeStreamResponse]:
+    challenge = {
+        "version": DAEMON_AUTH_VERSION,
+        "instance_id": _AUTH_INSTANCE_ID,
+        "timestamp": _AUTH_TIMESTAMP,
+        "proof": build_daemon_challenge_proof(
+            token,
+            _AUTH_INSTANCE_ID,
+            _AUTH_TIMESTAMP,
+            _AUTH_NONCE,
+        ),
+    }
+    response_proof = build_daemon_response_proof(
+        token,
+        _AUTH_INSTANCE_ID,
+        _AUTH_TIMESTAMP,
+        _AUTH_NONCE,
+    )
+    return [
+        _FakeStreamResponse(status_code=200, body=json.dumps(challenge).encode("utf-8")),
+        _FakeStreamResponse(
+            status_code=response_status,
+            body=response_body,
+            headers={
+                "content-type": "application/json",
+                DAEMON_AUTH_RESPONSE_HEADER: response_proof,
+            },
+        ),
+    ]
+
+
 @pytest.mark.asyncio
-async def test_forward_request_reloads_token_after_unauthorized(monkeypatch, tmp_path):
+async def test_forward_request_authenticates_before_sending_derived_bearer(
+    monkeypatch, tmp_path
+):
     outputs: list[bytes] = []
     monkeypatch.setattr(stdio_proxy, "_write_stdout", lambda data: outputs.append(data))
-
-    token_values = iter([[], ["fresh-token"]])
-    monkeypatch.setattr(stdio_proxy, "load_auth_tokens", lambda path: next(token_values))
+    monkeypatch.setattr(stdio_proxy, "load_auth_tokens", lambda path: ["fresh-token"])
+    monkeypatch.setattr(stdio_proxy.secrets, "token_hex", lambda size: _AUTH_NONCE)
 
     client = _FakeClient(
-        [
-            _FakeStreamResponse(status_code=401, body=b"unauthorized"),
-            _FakeStreamResponse(
-                status_code=200,
-                body=b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}',
-            ),
-        ]
+        _authenticated_responses(
+            "fresh-token",
+            b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}',
+        )
     )
 
     session_id = await stdio_proxy.forward_request(
@@ -76,9 +133,45 @@ async def test_forward_request_reloads_token_after_unauthorized(monkeypatch, tmp
     )
 
     assert session_id is None
+    assert client.calls[0]["method"] == "GET"
     assert "Authorization" not in client.calls[0]["headers"]
-    assert client.calls[1]["headers"]["Authorization"] == "Bearer fresh-token"
+    authorization = client.calls[1]["headers"]["Authorization"]
+    assert authorization.startswith(f"Bearer {DAEMON_AUTH_VERSION}.")
+    assert authorization != "Bearer fresh-token"
     assert outputs == [b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}']
+
+
+@pytest.mark.asyncio
+async def test_forward_request_rejects_unproved_daemon_without_disclosing_tokens(
+    monkeypatch, tmp_path
+):
+    outputs: list[bytes] = []
+    monkeypatch.setattr(stdio_proxy, "_write_stdout", lambda data: outputs.append(data))
+    monkeypatch.setattr(
+        stdio_proxy,
+        "load_auth_tokens",
+        lambda path: ["primary-token", "legacy-token"],
+    )
+    monkeypatch.setattr(stdio_proxy.secrets, "token_hex", lambda size: _AUTH_NONCE)
+
+    client = _FakeClient(
+        [_FakeStreamResponse(status_code=200, body=b'{"version":"sm1","proof":"fake"}')]
+    )
+
+    await stdio_proxy.forward_request(
+        client=client,
+        url="http://127.0.0.1:8765/mcp",
+        msg={"jsonrpc": "2.0", "id": 2, "method": "tools/call"},
+        session_id=None,
+        token_path=tmp_path / "auth.token",
+    )
+
+    assert len(client.calls) == 1
+    assert "Authorization" not in client.calls[0]["headers"]
+    assert "primary-token" not in json.dumps(client.calls)
+    assert "legacy-token" not in json.dumps(client.calls)
+    payload = json.loads(outputs[0].decode("utf-8"))
+    assert payload["error"]["code"] == -32003
 
 
 @pytest.mark.asyncio
@@ -88,8 +181,11 @@ async def test_forward_request_returns_jsonrpc_error_after_persistent_auth_failu
     outputs: list[bytes] = []
     monkeypatch.setattr(stdio_proxy, "_write_stdout", lambda data: outputs.append(data))
     monkeypatch.setattr(stdio_proxy, "load_auth_tokens", lambda path: ["stale-token"])
+    monkeypatch.setattr(stdio_proxy.secrets, "token_hex", lambda size: _AUTH_NONCE)
 
-    client = _FakeClient([_FakeStreamResponse(status_code=401, body=b"unauthorized")])
+    client = _FakeClient(
+        _authenticated_responses("stale-token", b"unauthorized", response_status=401)
+    )
 
     await stdio_proxy.forward_request(
         client=client,
@@ -107,19 +203,17 @@ async def test_forward_request_returns_jsonrpc_error_after_persistent_auth_failu
 
 
 @pytest.mark.asyncio
-async def test_forward_request_retries_alternate_candidate_token(monkeypatch, tmp_path):
+async def test_forward_request_selects_alternate_candidate_token_locally(monkeypatch, tmp_path):
     outputs: list[bytes] = []
     monkeypatch.setattr(stdio_proxy, "_write_stdout", lambda data: outputs.append(data))
     monkeypatch.setattr(stdio_proxy, "load_auth_tokens", lambda path: ["stale-token", "fresh-token"])
+    monkeypatch.setattr(stdio_proxy.secrets, "token_hex", lambda size: _AUTH_NONCE)
 
     client = _FakeClient(
-        [
-            _FakeStreamResponse(status_code=401, body=b"unauthorized"),
-            _FakeStreamResponse(
-                status_code=200,
-                body=b'{"jsonrpc":"2.0","id":11,"result":{"ok":true}}',
-            ),
-        ]
+        _authenticated_responses(
+            "fresh-token",
+            b'{"jsonrpc":"2.0","id":11,"result":{"ok":true}}',
+        )
     )
 
     await stdio_proxy.forward_request(
@@ -130,8 +224,10 @@ async def test_forward_request_retries_alternate_candidate_token(monkeypatch, tm
         token_path=tmp_path / "auth.token",
     )
 
-    assert client.calls[0]["headers"]["Authorization"] == "Bearer stale-token"
-    assert client.calls[1]["headers"]["Authorization"] == "Bearer fresh-token"
+    assert "Authorization" not in client.calls[0]["headers"]
+    authorization = client.calls[1]["headers"]["Authorization"]
+    assert authorization not in {"Bearer stale-token", "Bearer fresh-token"}
+    assert len(client.calls) == 2
     assert outputs == [b'{"jsonrpc":"2.0","id":11,"result":{"ok":true}}']
 
 
@@ -152,6 +248,7 @@ async def test_forward_request_converts_http_errors_to_jsonrpc_errors(
         msg={"jsonrpc": "2.0", "id": 3, "method": "tools/call"},
         session_id=None,
         token_path=tmp_path / "auth.token",
+        require_daemon_auth=False,
     )
 
     payload = json.loads(outputs[0].decode("utf-8"))
@@ -175,6 +272,7 @@ async def test_forward_request_emits_nothing_for_failed_notification(monkeypatch
         msg={"jsonrpc": "2.0", "method": "notifications/initialized"},
         session_id=None,
         token_path=tmp_path / "auth.token",
+        require_daemon_auth=False,
     )
 
     assert outputs == []
@@ -199,6 +297,7 @@ async def test_forward_request_catches_request_errors(monkeypatch, tmp_path, exc
         msg={"jsonrpc": "2.0", "id": 4, "method": "tools/call"},
         session_id=None,
         token_path=tmp_path / "auth.token",
+        require_daemon_auth=False,
     )
 
     payload = json.loads(outputs[0].decode("utf-8"))
@@ -225,6 +324,7 @@ async def test_forward_request_converts_malformed_json_body_to_jsonrpc_error(
         msg={"jsonrpc": "2.0", "id": 5, "method": "tools/call"},
         session_id=None,
         token_path=tmp_path / "auth.token",
+        require_daemon_auth=False,
     )
 
     payload = json.loads(outputs[0].decode("utf-8"))
@@ -264,6 +364,7 @@ async def test_forward_request_ignores_malformed_empty_comment_and_keepalive_sse
         msg={"jsonrpc": "2.0", "id": 9, "method": "tools/call"},
         session_id=None,
         token_path=tmp_path / "auth.token",
+        require_daemon_auth=False,
     )
 
     assert outputs == [b'{"jsonrpc":"2.0","id":9,"result":{"ok":true}}']
@@ -285,6 +386,7 @@ async def test_forward_request_forwards_valid_json_response(monkeypatch, tmp_pat
         msg={"jsonrpc": "2.0", "id": 12, "method": "tools/call"},
         session_id=None,
         token_path=tmp_path / "auth.token",
+        require_daemon_auth=False,
     )
 
     assert outputs == [b'{"jsonrpc":"2.0","id":12,"result":{}}']
@@ -314,6 +416,7 @@ async def test_forward_request_rejects_non_jsonrpc_valid_json(monkeypatch, tmp_p
             msg={"jsonrpc": "2.0", "id": 12, "method": "tools/call"},
             session_id=None,
             token_path=tmp_path / "auth.token",
+            require_daemon_auth=False,
         )
 
     # 6 request errors should be emitted
@@ -337,6 +440,7 @@ async def test_forward_request_rejects_non_jsonrpc_valid_json(monkeypatch, tmp_p
         msg={"jsonrpc": "2.0", "method": "notifications/initialized"},
         session_id=None,
         token_path=tmp_path / "auth.token",
+        require_daemon_auth=False,
     )
     assert outputs == []
 
